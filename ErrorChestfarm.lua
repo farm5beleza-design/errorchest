@@ -1,5 +1,5 @@
 --[[
-    ERROR CHEST AUTO FARM v3  |  Pet Simulator X  |  Delta Executor
+    ERROR CHEST AUTO FARM v5  |  Pet Simulator X  |  Delta Executor
     ---------------------------------------------------------------
     - Detector identifica o baú por NOME + TAMANHO + MESH (não confunde
       com outros itens que tenham o mesmo nome, ex: "Coins")
@@ -16,6 +16,7 @@ local UserInputService = game:GetService("UserInputService")
 local TweenService     = game:GetService("TweenService")
 local GuiService       = game:GetService("GuiService")
 local CoreGui          = game:GetService("CoreGui")
+local RS               = game:GetService("ReplicatedStorage")
 
 local VirtualInputManager
 pcall(function() VirtualInputManager = game:GetService("VirtualInputManager") end)
@@ -45,6 +46,11 @@ local CONFIG = {
     TP_OFFSET     = Vector3.new(0, 3, 0),
     MAX_DISTANCE  = 12,
     DETECT_RADIUS = 40,
+    -- Troca de mundo: ReplicatedStorage.RemoteEvent:FireServer("<mundo>")
+    WORLD_HOP       = false,
+    WORLDS          = { "Spawn", "Fantasy", "Tech", "Axolotl Ocean", "Pixel", "Cat", "Doodle" },
+    IDLE_BEFORE_HOP = 6,   -- s sem baús pendentes antes de trocar
+    WORLD_WAIT      = 8,   -- s de espera após trocar de mundo
 }
 
 ----------------------------------------------------------------
@@ -60,6 +66,8 @@ local State = {
     Found     = 0,
     Done      = 0,
     Destroyed = false,
+    WorldIndex = 0,
+    LastWorld  = "-",
 }
 local Connections = {}
 local updateUI -- definido na seção de UI
@@ -251,7 +259,6 @@ local function setTarget(name, exact, sig)
     end)
     if updateUI then updateUI() end
 end
-
 ----------------------------------------------------------------
 -- DETECTOR (agrupa por nome + mesh + tamanho)
 ----------------------------------------------------------------
@@ -359,6 +366,24 @@ local function teleportTo(chest)
 end
 
 ----------------------------------------------------------------
+-- TROCA DE MUNDO
+----------------------------------------------------------------
+local function hopWorld()
+    local worlds = CONFIG.WORLDS
+    if #worlds == 0 then return false end
+    local remote = RS:FindFirstChild("RemoteEvent")
+    if not (remote and remote:IsA("RemoteEvent")) then
+        warn("[ErrorChestFarm] RemoteEvent de mundos não encontrado")
+        return false
+    end
+    State.WorldIndex = (State.WorldIndex % #worlds) + 1
+    local name = worlds[State.WorldIndex]
+    local ok = pcall(function() remote:FireServer(name) end)
+    if ok then State.LastWorld = name end
+    return ok, name
+end
+
+----------------------------------------------------------------
 -- INTERAÇÃO / AUTO CLICK (centro da tela)
 ----------------------------------------------------------------
 local function centerClick()
@@ -419,7 +444,7 @@ local function farmLoop(myToken)
     local function alive()
         return State.Running and State.Token == myToken and not State.Destroyed
     end
-    local lastScan = 0
+    local lastScan, idleSince = 0, nil
     while alive() do
         local ok, err = pcall(function()
             if os.clock() - lastScan >= CONFIG.SCAN_INTERVAL then
@@ -429,8 +454,20 @@ local function farmLoop(myToken)
             if not getRoot() then task.wait(1) return end
             local chest = getNearest(getPending())
             if chest then
+                idleSince = nil
                 processChest(chest, alive)
             else
+                -- sem baús pendentes: troca de mundo (se ligado)
+                if CONFIG.WORLD_HOP then
+                    idleSince = idleSince or os.clock()
+                    if os.clock() - idleSince >= CONFIG.IDLE_BEFORE_HOP then
+                        idleSince = nil
+                        hopWorld()
+                        if updateUI then updateUI() end
+                        task.wait(CONFIG.WORLD_WAIT)
+                        lastScan = 0 -- força nova varredura
+                    end
+                end
                 task.wait(1)
             end
         end)
@@ -474,6 +511,7 @@ local function teleportToNearest()
     if updateUI then updateUI() end
 end
 
+
 ----------------------------------------------------------------
 -- INTERFACE
 ----------------------------------------------------------------
@@ -510,7 +548,7 @@ do
     end
 end
 
-local HEADER_H, FULL_H, WIDTH = 36, 270, 260
+local HEADER_H, FULL_H, WIDTH = 36, 290, 260
 
 local main = create("Frame", {
     Name = "Main", Size = UDim2.fromOffset(WIDTH, FULL_H),
@@ -571,7 +609,7 @@ local function button(text, color, order, parent, height)
 end
 
 local statusLabel = infoLabel(1)
-local targetLabel = infoLabel(2, 44)
+local targetLabel = infoLabel(2, 58)
 local foundLabel  = infoLabel(3)
 local doneLabel   = infoLabel(4)
 local startBtn    = button("START AUTO FARM", COLORS.Green, 5)
@@ -599,23 +637,35 @@ local timePlus = create("TextButton", {
     TextSize = 18, TextColor3 = COLORS.Text, Parent = timeRow,
 }, { corner(6) })
 
+-- Troca de mundo
+local hopBtn = button("TROCAR DE MUNDO: OFF", COLORS.Header, 9)
+local worldsBox = create("TextBox", {
+    Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = COLORS.Header,
+    Text = table.concat(CONFIG.WORLDS, ","),
+    PlaceholderText = "Mundos separados por vírgula",
+    PlaceholderColor3 = COLORS.Sub, ClearTextOnFocus = false,
+    Font = Enum.Font.Gotham, TextSize = 12, TextColor3 = COLORS.Text,
+    LayoutOrder = 10, Parent = content,
+}, { corner(6) })
+local hopNowBtn = button("IR AO PRÓXIMO MUNDO (teste)", COLORS.Blue, 11)
+
 create("TextLabel", {
     Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1,
     Text = "Nome do baú (digite) ou use o detector:",
     Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = COLORS.Sub,
-    TextWrapped = true, LayoutOrder = 9, Parent = content,
+    TextWrapped = true, LayoutOrder = 12, Parent = content,
 })
 local nameBox = create("TextBox", {
     Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = COLORS.Header,
     Text = "", PlaceholderText = "ex: Error Chest",
     PlaceholderColor3 = COLORS.Sub, ClearTextOnFocus = false,
     Font = Enum.Font.Gotham, TextSize = 13, TextColor3 = COLORS.Text,
-    LayoutOrder = 10, Parent = content,
+    LayoutOrder = 13, Parent = content,
 }, { corner(6) })
-local detectBtn = button("🔍 DETECTAR BAÚ PERTO DE MIM", COLORS.Orange, 11)
+local detectBtn = button("🔍 DETECTAR BAÚ PERTO DE MIM", COLORS.Orange, 14)
 local resultsFrame = create("Frame", {
     Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
-    BackgroundTransparency = 1, LayoutOrder = 12, Parent = content,
+    BackgroundTransparency = 1, LayoutOrder = 15, Parent = content,
 }, {
     create("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }),
 })
@@ -641,8 +691,10 @@ updateUI = function()
         statusLabel.TextColor3 = State.Running and COLORS.Green or COLORS.Red
         local mode = CONFIG.EXACT and "exato" or "contém"
         if CONFIG.SIG then mode = mode .. " + forma/tamanho" end
-        targetLabel.Text = string.format("Alvo: \"%s\" (%s)\nPendentes: %d",
-            CONFIG.CHEST_NAME, mode, #getPending())
+        targetLabel.Text = string.format("Alvo: \"%s\" (%s)\nPendentes: %d\nÚltimo mundo: %s",
+            CONFIG.CHEST_NAME, mode, #getPending(), State.LastWorld)
+        hopBtn.Text = "TROCAR DE MUNDO: " .. (CONFIG.WORLD_HOP and "ON" or "OFF")
+        hopBtn.BackgroundColor3 = CONFIG.WORLD_HOP and COLORS.Green or COLORS.Header
         foundLabel.Text = "Error Chests encontrados: " .. State.Found
         doneLabel.Text  = "Error Chests concluídos: " .. State.Done
         timeLabel.Text  = "Tempo por baú: " .. CONFIG.INTERACT_TIME .. "s"
@@ -655,6 +707,28 @@ end
 startBtn.Activated:Connect(startFarm)
 stopBtn.Activated:Connect(stopFarm)
 tpBtn.Activated:Connect(function() pcall(teleportToNearest) end)
+
+hopBtn.Activated:Connect(function()
+    CONFIG.WORLD_HOP = not CONFIG.WORLD_HOP
+    updateUI()
+end)
+worldsBox.FocusLost:Connect(function()
+    local list = {}
+    for w in string.gmatch(worldsBox.Text, "[^,]+") do
+        w = w:gsub("^%s+", ""):gsub("%s+$", "")
+        if w ~= "" then list[#list + 1] = w end
+    end
+    if #list > 0 then
+        CONFIG.WORLDS = list
+        State.WorldIndex = 0
+    end
+end)
+hopNowBtn.Activated:Connect(function()
+    task.spawn(function()
+        hopWorld()
+        updateUI()
+    end)
+end)
 
 timeMinus.Activated:Connect(function()
     CONFIG.INTERACT_TIME = math.max(2, CONFIG.INTERACT_TIME - 1)
@@ -771,4 +845,4 @@ ENV.__ErrorChestFarm = {
 }
 
 updateUI()
-print("[ErrorChestFarm] v3 carregado.")
+print("[ErrorChestFarm] v5 carregado.")
