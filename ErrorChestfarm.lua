@@ -1,5 +1,5 @@
 --[[
-    ERROR CHEST AUTO FARM v5  |  Pet Simulator X  |  Delta Executor
+    ERROR CHEST AUTO FARM v6  |  Pet Simulator X  |  Delta Executor
     ---------------------------------------------------------------
     - Detector identifica o baú por NOME + TAMANHO + MESH (não confunde
       com outros itens que tenham o mesmo nome, ex: "Coins")
@@ -17,6 +17,7 @@ local TweenService     = game:GetService("TweenService")
 local GuiService       = game:GetService("GuiService")
 local CoreGui          = game:GetService("CoreGui")
 local RS               = game:GetService("ReplicatedStorage")
+local HttpService      = game:GetService("HttpService")
 
 local VirtualInputManager
 pcall(function() VirtualInputManager = game:GetService("VirtualInputManager") end)
@@ -37,8 +38,9 @@ end
 local CONFIG = {
     CHEST_NAME    = "error chest",   -- nome do baú (minúsculo)
     EXACT         = false,           -- true = nome exato / false = contém
-    SIG           = nil,             -- assinatura (tamanho/mesh) do baú
-    SIZE_TOL      = 0.2,             -- tolerância de tamanho (20%)
+    SIGS          = {},              -- alvos salvos {name,class,size,mesh,tex}
+    STRICT_MESH   = false,           -- true = exige mesh/textura iguais
+    SIZE_TOL      = 0.1,             -- tolerância de tamanho (10%)
     SCAN_INTERVAL = 3,
     INTERACT_TIME = 6,               -- segundos por baú (ajustável na UI)
     POST_TP_WAIT  = 1,               -- espera após teleportar
@@ -68,6 +70,8 @@ local State = {
     Destroyed = false,
     WorldIndex = 0,
     LastWorld  = "-",
+    WorldPos   = {},      -- [mundo] = Vector3 (posição aprendida)
+    Learning   = false,
 }
 local Connections = {}
 local updateUI -- definido na seção de UI
@@ -144,9 +148,7 @@ end
 ----------------------------------------------------------------
 -- LOCALIZAÇÃO DOS BAÚS
 ----------------------------------------------------------------
-local function matchesSig(inst)
-    local sig = CONFIG.SIG
-    if not sig then return true end
+local function matchesSig(inst, sig)
     if inst.ClassName ~= sig.class then return false end
     if sig.size then
         local size = getSize(inst)
@@ -154,7 +156,7 @@ local function matchesSig(inst)
         local ratio = (size - sig.size).Magnitude / math.max(sig.size.Magnitude, 0.01)
         if ratio > CONFIG.SIZE_TOL then return false end
     end
-    if sig.mesh or sig.tex then
+    if CONFIG.STRICT_MESH and (sig.mesh or sig.tex) then
         local mesh, tex = getMeshInfo(inst)
         if sig.mesh and mesh ~= sig.mesh then return false end
         if sig.tex and tex ~= sig.tex then return false end
@@ -167,12 +169,18 @@ local function matchesTarget(inst)
         return false
     end
     local n = string.lower(inst.Name)
-    if CONFIG.EXACT then
-        if n ~= CONFIG.CHEST_NAME then return false end
-    elseif not string.find(n, CONFIG.CHEST_NAME, 1, true) then
+    -- com alvos salvos: nome + tamanho (+ mesh se ligado)
+    if #CONFIG.SIGS > 0 then
+        for _, sig in ipairs(CONFIG.SIGS) do
+            if string.lower(sig.name) == n and matchesSig(inst, sig) then
+                return true
+            end
+        end
         return false
     end
-    return matchesSig(inst)
+    -- sem alvos salvos: usa o nome digitado
+    if CONFIG.EXACT then return n == CONFIG.CHEST_NAME end
+    return string.find(n, CONFIG.CHEST_NAME, 1, true) ~= nil
 end
 
 local function hasKnownAncestor(inst)
@@ -243,12 +251,48 @@ local function markDone(chest)
     end
 end
 
-local function setTarget(name, exact, sig)
-    name = string.lower((tostring(name or ""):gsub("^%s+", ""):gsub("%s+$", "")))
-    if name == "" then return end
-    CONFIG.CHEST_NAME = name
-    CONFIG.EXACT = exact and true or false
-    CONFIG.SIG = sig
+-- Persistência (arquivo no workspace do executor)
+local SAVE_FILE = "ErrorChestFarm_data.json"
+
+local function saveData()
+    if not writefile then return end
+    pcall(function()
+        local sigs = {}
+        for _, sg in ipairs(CONFIG.SIGS) do
+            sigs[#sigs + 1] = {
+                name = sg.name, class = sg.class, mesh = sg.mesh, tex = sg.tex,
+                size = sg.size and { sg.size.X, sg.size.Y, sg.size.Z } or nil,
+            }
+        end
+        local worlds = {}
+        for w, p in pairs(State.WorldPos) do worlds[w] = { p.X, p.Y, p.Z } end
+        writefile(SAVE_FILE, HttpService:JSONEncode({ sigs = sigs, worlds = worlds }))
+    end)
+end
+
+local function loadData()
+    if not (isfile and readfile and isfile(SAVE_FILE)) then return end
+    pcall(function()
+        local data = HttpService:JSONDecode(readfile(SAVE_FILE))
+        for _, sg in ipairs(data.sigs or {}) do
+            CONFIG.SIGS[#CONFIG.SIGS + 1] = {
+                name = sg.name, class = sg.class, mesh = sg.mesh, tex = sg.tex,
+                size = sg.size and Vector3.new(sg.size[1], sg.size[2], sg.size[3]) or nil,
+            }
+        end
+        for w, p in pairs(data.worlds or {}) do
+            State.WorldPos[w] = Vector3.new(p[1], p[2], p[3])
+        end
+    end)
+end
+
+local function countWorlds()
+    local n = 0
+    for _ in pairs(State.WorldPos) do n += 1 end
+    return n
+end
+
+local function resetCaches()
     State.Known = setmetatable({}, weak)
     State.Completed = setmetatable({}, weak)
     State.Rejected = setmetatable({}, weak)
@@ -257,8 +301,49 @@ local function setTarget(name, exact, sig)
         scan()
         if updateUI then updateUI() end
     end)
+end
+
+-- Adiciona um alvo escolhido no detector (retorna true se for novo)
+local function addSig(sig)
+    for _, sg in ipairs(CONFIG.SIGS) do
+        if string.lower(sg.name) == string.lower(sig.name) and sg.class == sig.class
+            and sg.size and sig.size
+            and (sg.size - sig.size).Magnitude <= math.max(sg.size.Magnitude, 0.01) * 0.05 then
+            return false
+        end
+    end
+    CONFIG.SIGS[#CONFIG.SIGS + 1] = sig
+    saveData()
+    State.Rejected = setmetatable({}, weak)
+    task.spawn(function()
+        scan()
+        if updateUI then updateUI() end
+    end)
+    if updateUI then updateUI() end
+    return true
+end
+
+-- Nome digitado (substitui os alvos salvos)
+local function setTarget(name)
+    name = string.lower((tostring(name or ""):gsub("^%s+", ""):gsub("%s+$", "")))
+    if name == "" then return end
+    CONFIG.CHEST_NAME = name
+    CONFIG.EXACT = false
+    CONFIG.SIGS = {}
+    saveData()
+    resetCaches()
     if updateUI then updateUI() end
 end
+
+local function clearSigs()
+    CONFIG.SIGS = {}
+    saveData()
+    resetCaches()
+    if updateUI then updateUI() end
+end
+
+loadData()
+
 ----------------------------------------------------------------
 -- DETECTOR (agrupa por nome + mesh + tamanho)
 ----------------------------------------------------------------
@@ -379,8 +464,72 @@ local function hopWorld()
     State.WorldIndex = (State.WorldIndex % #worlds) + 1
     local name = worlds[State.WorldIndex]
     local ok = pcall(function() remote:FireServer(name) end)
+    -- o aviso ao servidor não move o personagem: vai até a posição aprendida
+    local pos = State.WorldPos[name]
+    if ok and pos then
+        task.wait(1.5)
+        local root = getRoot()
+        if root then
+            pcall(function() root.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0)) end)
+        end
+    end
     if ok then State.LastWorld = name end
     return ok, name
+end
+
+-- Aprendizado: quando VOCÊ troca de mundo pelo menu, guarda onde o
+-- personagem apareceu (usado depois para ir até lá sozinho)
+local learnInstalled = false
+local function installLearner()
+    if learnInstalled then return true end
+    if not (hookmetamethod and getnamecallmethod) then return false end
+    local ok = pcall(function()
+        local old
+        local wrap = newcclosure or function(f) return f end
+        old = hookmetamethod(game, "__namecall", wrap(function(self, ...)
+            if State.Destroyed or not State.Learning then
+                return old(self, ...)
+            end
+            local m = getnamecallmethod()
+            if m == "FireServer" and not (checkcaller and checkcaller())
+                and self.Name == "RemoteEvent" then
+                local a1 = (...)
+                if type(a1) == "string" then
+                    task.spawn(function()
+                        pcall(function()
+                            local wname
+                            for _, w in ipairs(CONFIG.WORLDS) do
+                                if string.lower(w) == string.lower(a1) then wname = w end
+                            end
+                            if not wname then return end
+                            local root = getRoot()
+                            if not root then return end
+                            local before = root.Position
+                            local t0 = os.clock()
+                            while os.clock() - t0 < 10 do
+                                task.wait(0.4)
+                                local r = getRoot()
+                                if r and (r.Position - before).Magnitude > 100 then
+                                    task.wait(1.5) -- espera estabilizar
+                                    r = getRoot()
+                                    if r then
+                                        State.WorldPos[wname] = r.Position
+                                        State.LastWorld = wname
+                                        saveData()
+                                        if updateUI then updateUI() end
+                                    end
+                                    return
+                                end
+                            end
+                        end)
+                    end)
+                end
+            end
+            return old(self, ...)
+        end))
+    end)
+    learnInstalled = ok
+    return ok
 end
 
 ----------------------------------------------------------------
@@ -511,7 +660,6 @@ local function teleportToNearest()
     if updateUI then updateUI() end
 end
 
-
 ----------------------------------------------------------------
 -- INTERFACE
 ----------------------------------------------------------------
@@ -548,7 +696,7 @@ do
     end
 end
 
-local HEADER_H, FULL_H, WIDTH = 36, 290, 260
+local HEADER_H, FULL_H, WIDTH = 36, 300, 260
 
 local main = create("Frame", {
     Name = "Main", Size = UDim2.fromOffset(WIDTH, FULL_H),
@@ -609,7 +757,7 @@ local function button(text, color, order, parent, height)
 end
 
 local statusLabel = infoLabel(1)
-local targetLabel = infoLabel(2, 58)
+local targetLabel = infoLabel(2, 72)
 local foundLabel  = infoLabel(3)
 local doneLabel   = infoLabel(4)
 local startBtn    = button("START AUTO FARM", COLORS.Green, 5)
@@ -648,24 +796,27 @@ local worldsBox = create("TextBox", {
     LayoutOrder = 10, Parent = content,
 }, { corner(6) })
 local hopNowBtn = button("IR AO PRÓXIMO MUNDO (teste)", COLORS.Blue, 11)
+local learnBtn = button("APRENDER MUNDOS: OFF", COLORS.Header, 12)
+local meshBtn = button("FILTRO MESH/TEXTURA: OFF", COLORS.Header, 13)
+local clearSigsBtn = button("LIMPAR ALVOS SALVOS", COLORS.Red, 14)
 
 create("TextLabel", {
     Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1,
     Text = "Nome do baú (digite) ou use o detector:",
     Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = COLORS.Sub,
-    TextWrapped = true, LayoutOrder = 12, Parent = content,
+    TextWrapped = true, LayoutOrder = 15, Parent = content,
 })
 local nameBox = create("TextBox", {
     Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = COLORS.Header,
     Text = "", PlaceholderText = "ex: Error Chest",
     PlaceholderColor3 = COLORS.Sub, ClearTextOnFocus = false,
     Font = Enum.Font.Gotham, TextSize = 13, TextColor3 = COLORS.Text,
-    LayoutOrder = 13, Parent = content,
+    LayoutOrder = 16, Parent = content,
 }, { corner(6) })
-local detectBtn = button("🔍 DETECTAR BAÚ PERTO DE MIM", COLORS.Orange, 14)
+local detectBtn = button("🔍 DETECTAR BAÚ PERTO DE MIM", COLORS.Orange, 17)
 local resultsFrame = create("Frame", {
     Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
-    BackgroundTransparency = 1, LayoutOrder = 15, Parent = content,
+    BackgroundTransparency = 1, LayoutOrder = 18, Parent = content,
 }, {
     create("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }),
 })
@@ -689,12 +840,21 @@ updateUI = function()
     pcall(function()
         statusLabel.Text = State.Running and "Status: 🟢 ON" or "Status: 🔴 OFF"
         statusLabel.TextColor3 = State.Running and COLORS.Green or COLORS.Red
-        local mode = CONFIG.EXACT and "exato" or "contém"
-        if CONFIG.SIG then mode = mode .. " + forma/tamanho" end
-        targetLabel.Text = string.format("Alvo: \"%s\" (%s)\nPendentes: %d\nÚltimo mundo: %s",
-            CONFIG.CHEST_NAME, mode, #getPending(), State.LastWorld)
+        local alvo
+        if #CONFIG.SIGS > 0 then
+            alvo = #CONFIG.SIGS .. " salvo(s) (nome + tamanho)"
+        else
+            alvo = "\"" .. CONFIG.CHEST_NAME .. "\" (só pelo nome)"
+        end
+        targetLabel.Text = string.format(
+            "Alvo: %s\nPendentes: %d\nÚltimo mundo: %s\nMundos aprendidos: %d",
+            alvo, #getPending(), State.LastWorld, countWorlds())
         hopBtn.Text = "TROCAR DE MUNDO: " .. (CONFIG.WORLD_HOP and "ON" or "OFF")
         hopBtn.BackgroundColor3 = CONFIG.WORLD_HOP and COLORS.Green or COLORS.Header
+        learnBtn.Text = "APRENDER MUNDOS: " .. (State.Learning and "ON" or "OFF")
+        learnBtn.BackgroundColor3 = State.Learning and COLORS.Green or COLORS.Header
+        meshBtn.Text = "FILTRO MESH/TEXTURA: " .. (CONFIG.STRICT_MESH and "ON" or "OFF")
+        meshBtn.BackgroundColor3 = CONFIG.STRICT_MESH and COLORS.Green or COLORS.Header
         foundLabel.Text = "Error Chests encontrados: " .. State.Found
         doneLabel.Text  = "Error Chests concluídos: " .. State.Done
         timeLabel.Text  = "Tempo por baú: " .. CONFIG.INTERACT_TIME .. "s"
@@ -729,6 +889,20 @@ hopNowBtn.Activated:Connect(function()
         updateUI()
     end)
 end)
+learnBtn.Activated:Connect(function()
+    State.Learning = not State.Learning
+    if State.Learning and not installLearner() then
+        State.Learning = false
+        warn("[ErrorChestFarm] hook não suportado: aprendizado indisponível")
+    end
+    updateUI()
+end)
+meshBtn.Activated:Connect(function()
+    CONFIG.STRICT_MESH = not CONFIG.STRICT_MESH
+    resetCaches()
+    updateUI()
+end)
+clearSigsBtn.Activated:Connect(clearSigs)
 
 timeMinus.Activated:Connect(function()
     CONFIG.INTERACT_TIME = math.max(2, CONFIG.INTERACT_TIME - 1)
@@ -741,7 +915,7 @@ end)
 
 nameBox.FocusLost:Connect(function()
     if nameBox.Text ~= "" then
-        setTarget(nameBox.Text, false, nil)
+        setTarget(nameBox.Text)
     end
 end)
 
@@ -765,11 +939,12 @@ detectBtn.Activated:Connect(function()
                 b.Font = Enum.Font.Gotham
                 b.TextSize = 11
                 b.Activated:Connect(function()
-                    setTarget(g.sig.name, true, g.sig)
+                    local isNew = addSig(g.sig)
                     nameBox.Text = g.sig.name
                     clearResults()
-                    addResultLabel("✅ Alvo definido: " .. g.sig.name ..
-                        ". Agora toque em START.")
+                    addResultLabel((isNew and "✅ Alvo salvo: " or "ℹ️ Já salvo: ") ..
+                        g.sig.name .. " " .. sizeText(g.sig.size) ..
+                        " (total " .. #CONFIG.SIGS .. "). Toque em START.")
                 end)
             end
         end
@@ -845,4 +1020,4 @@ ENV.__ErrorChestFarm = {
 }
 
 updateUI()
-print("[ErrorChestFarm] v5 carregado.")
+print("[ErrorChestFarm] v6 carregado.")
