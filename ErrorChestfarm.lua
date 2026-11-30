@@ -1,9 +1,10 @@
 --[[
-    ERROR CHEST AUTO FARM v2  |  Pet Simulator X  |  Delta Executor
+    ERROR CHEST AUTO FARM v3  |  Pet Simulator X  |  Delta Executor
     ---------------------------------------------------------------
-    - Detecta o nome real do baú (botão "DETECTAR BAÚ PERTO DE MIM")
-    - Teleporta, interage (ClickDetector / ProximityPrompt / clique virtual)
-    - Percorre todos sem repetir os já concluídos
+    - Detector identifica o baú por NOME + TAMANHO + MESH (não confunde
+      com outros itens que tenham o mesmo nome, ex: "Coins")
+    - Clique virtual no CENTRO da tela (câmera aponta para o baú)
+    - Tempo por baú ajustável na UI (botões - e +)
     - UI arrastável, minimizável e com rolagem (PC e mobile)
 ]]
 
@@ -33,14 +34,17 @@ end
 -- CONFIGURAÇÕES
 ----------------------------------------------------------------
 local CONFIG = {
-    CHEST_NAME    = "error chest",          -- nome do baú (minúsculo)
-    EXACT         = false,                  -- true = nome exato / false = contém
+    CHEST_NAME    = "error chest",   -- nome do baú (minúsculo)
+    EXACT         = false,           -- true = nome exato / false = contém
+    SIG           = nil,             -- assinatura (tamanho/mesh) do baú
+    SIZE_TOL      = 0.2,             -- tolerância de tamanho (20%)
     SCAN_INTERVAL = 3,
-    INTERACT_TIME = 3,
-    CLICK_DELAY   = 0.15,
+    INTERACT_TIME = 6,               -- segundos por baú (ajustável na UI)
+    POST_TP_WAIT  = 1,               -- espera após teleportar
+    CLICK_DELAY   = 0.2,
     TP_OFFSET     = Vector3.new(0, 3, 0),
     MAX_DISTANCE  = 12,
-    DETECT_RADIUS = 40,                     -- raio do detector (studs)
+    DETECT_RADIUS = 40,
 }
 
 ----------------------------------------------------------------
@@ -52,11 +56,13 @@ local State = {
     Token     = 0,
     Known     = setmetatable({}, weak),
     Completed = setmetatable({}, weak),
+    Rejected  = setmetatable({}, weak), -- [inst] = hora da última rejeição
     Found     = 0,
     Done      = 0,
     Destroyed = false,
 }
 local Connections = {}
+local updateUI -- definido na seção de UI
 
 ----------------------------------------------------------------
 -- UTILITÁRIOS
@@ -85,18 +91,80 @@ local function getPosition(obj)
     return ok and pos or nil
 end
 
+local function getSize(obj)
+    local ok, s = pcall(function()
+        if obj:IsA("Model") then return obj:GetExtentsSize() end
+        if obj:IsA("BasePart") then return obj.Size end
+    end)
+    return ok and s or nil
+end
+
+-- Retorna MeshId e TextureId do objeto (ou do primeiro mesh dentro dele)
+local function getMeshInfo(obj)
+    local mesh, tex
+    local function check(o)
+        if o:IsA("MeshPart") then
+            mesh = mesh or o.MeshId
+            tex = tex or o.TextureID
+        elseif o:IsA("SpecialMesh") then
+            mesh = mesh or o.MeshId
+            tex = tex or o.TextureId
+        end
+    end
+    pcall(function()
+        check(obj)
+        if not mesh then
+            for _, d in ipairs(obj:GetDescendants()) do
+                check(d)
+                if mesh then break end
+            end
+        end
+    end)
+    if mesh == "" then mesh = nil end
+    if tex == "" then tex = nil end
+    return mesh, tex
+end
+
+local function buildSig(obj)
+    local mesh, tex = getMeshInfo(obj)
+    return {
+        name = obj.Name, class = obj.ClassName,
+        size = getSize(obj), mesh = mesh, tex = tex,
+    }
+end
+
 ----------------------------------------------------------------
 -- LOCALIZAÇÃO DOS BAÚS
 ----------------------------------------------------------------
-local function matchesName(inst)
+local function matchesSig(inst)
+    local sig = CONFIG.SIG
+    if not sig then return true end
+    if inst.ClassName ~= sig.class then return false end
+    if sig.size then
+        local size = getSize(inst)
+        if not size then return false end
+        local ratio = (size - sig.size).Magnitude / math.max(sig.size.Magnitude, 0.01)
+        if ratio > CONFIG.SIZE_TOL then return false end
+    end
+    if sig.mesh or sig.tex then
+        local mesh, tex = getMeshInfo(inst)
+        if sig.mesh and mesh ~= sig.mesh then return false end
+        if sig.tex and tex ~= sig.tex then return false end
+    end
+    return true
+end
+
+local function matchesTarget(inst)
     if not (inst:IsA("Model") or inst:IsA("BasePart") or inst:IsA("Folder")) then
         return false
     end
     local n = string.lower(inst.Name)
     if CONFIG.EXACT then
-        return n == CONFIG.CHEST_NAME
+        if n ~= CONFIG.CHEST_NAME then return false end
+    elseif not string.find(n, CONFIG.CHEST_NAME, 1, true) then
+        return false
     end
-    return string.find(n, CONFIG.CHEST_NAME, 1, true) ~= nil
+    return matchesSig(inst)
 end
 
 local function hasKnownAncestor(inst)
@@ -109,11 +177,17 @@ local function hasKnownAncestor(inst)
 end
 
 local function register(inst)
-    if State.Known[inst] or not matchesName(inst) or hasKnownAncestor(inst) then
-        return
+    if State.Known[inst] then return end
+    -- evita reavaliar a cada scan (reavalia após 15s, caso o baú ainda carregue)
+    local rej = State.Rejected[inst]
+    if rej and os.clock() - rej < 15 then return end
+
+    if matchesTarget(inst) and not hasKnownAncestor(inst) then
+        State.Known[inst] = true
+        State.Found += 1
+    else
+        State.Rejected[inst] = os.clock()
     end
-    State.Known[inst] = true
-    State.Found += 1
 end
 
 local function scan()
@@ -122,7 +196,7 @@ local function scan()
         for _, inst in ipairs(workspace:GetDescendants()) do
             register(inst)
             i += 1
-            if i % 3000 == 0 then task.wait() end -- evita travar
+            if i % 3000 == 0 then task.wait() end
         end
     end)
     if not ok then warn("[ErrorChestFarm] Erro no scan:", err) end
@@ -161,15 +235,15 @@ local function markDone(chest)
     end
 end
 
--- Define novo nome-alvo e reinicia contadores
-local updateUI
-local function setTarget(name, exact)
-    name = string.lower((name or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+local function setTarget(name, exact, sig)
+    name = string.lower((tostring(name or ""):gsub("^%s+", ""):gsub("%s+$", "")))
     if name == "" then return end
     CONFIG.CHEST_NAME = name
     CONFIG.EXACT = exact and true or false
+    CONFIG.SIG = sig
     State.Known = setmetatable({}, weak)
     State.Completed = setmetatable({}, weak)
+    State.Rejected = setmetatable({}, weak)
     State.Found, State.Done = 0, 0
     task.spawn(function()
         scan()
@@ -179,7 +253,7 @@ local function setTarget(name, exact)
 end
 
 ----------------------------------------------------------------
--- DETECTOR: lista objetos perto do jogador
+-- DETECTOR (agrupa por nome + mesh + tamanho)
 ----------------------------------------------------------------
 local function isPlayerObject(inst)
     for _, plr in ipairs(Players:GetPlayers()) do
@@ -190,16 +264,21 @@ local function isPlayerObject(inst)
     return false
 end
 
+local function sizeText(size)
+    if not size then return "?" end
+    return string.format("%.0f×%.0f×%.0f", size.X, size.Y, size.Z)
+end
+
 local function detectNearby(radius)
     local root = getRoot()
     if not root then return {} end
-    local best, i = {}, 0
+    local groups, i = {}, 0
+
     for _, inst in ipairs(workspace:GetDescendants()) do
         i += 1
         if i % 3000 == 0 then task.wait() end
         local isModel, isPart = inst:IsA("Model"), inst:IsA("BasePart")
         if (isModel or isPart) and not inst:IsA("Terrain") then
-            -- peças dentro de Model são representadas pelo Model
             local insideModel = isPart and inst.Parent and inst.Parent:IsA("Model")
             local tooBig = isPart and inst.Size.Magnitude > 80
             if not insideModel and not tooBig then
@@ -207,28 +286,64 @@ local function detectNearby(radius)
                 if pos then
                     local d = (pos - root.Position).Magnitude
                     if d <= radius and not isPlayerObject(inst) then
-                        local cur = best[inst.Name]
-                        if not cur or d < cur.dist then
-                            best[inst.Name] = {
-                                name = inst.Name, class = inst.ClassName,
-                                dist = d, path = inst:GetFullName(),
-                            }
+                        local sig = buildSig(inst)
+                        local key = table.concat({
+                            sig.name, sig.class, tostring(sig.mesh), tostring(sig.tex),
+                            sig.size and string.format("%.0f,%.0f,%.0f",
+                                sig.size.X, sig.size.Y, sig.size.Z) or "",
+                        }, "|")
+                        local g = groups[key]
+                        if not g then
+                            groups[key] = { sig = sig, dist = d, count = 1,
+                                path = inst:GetFullName() }
+                        else
+                            g.count += 1
+                            if d < g.dist then g.dist, g.path = d, inst:GetFullName() end
                         end
                     end
                 end
             end
         end
     end
+
     local list = {}
-    for _, v in pairs(best) do list[#list + 1] = v end
+    for _, g in pairs(groups) do list[#list + 1] = g end
     table.sort(list, function(a, b) return a.dist < b.dist end)
+
     local out = {}
-    for n = 1, math.min(12, #list) do
-        out[n] = list[n]
-        print(string.format("[ErrorChestFarm] %s (%s) %.0fm -> %s",
-            list[n].name, list[n].class, list[n].dist, list[n].path))
+    for n = 1, math.min(15, #list) do
+        local g = list[n]
+        out[n] = g
+        print(string.format("[ErrorChestFarm] %s (%s) tam=%s mesh=%s tex=%s %.0fm x%d -> %s",
+            g.sig.name, g.sig.class, sizeText(g.sig.size), tostring(g.sig.mesh),
+            tostring(g.sig.tex), g.dist, g.count, g.path))
     end
     return out
+end
+
+----------------------------------------------------------------
+-- CÂMERA (aponta para o baú durante a interação)
+----------------------------------------------------------------
+local camLocked, prevCamType = false, nil
+
+local function lockCamera(pos)
+    pcall(function()
+        local cam = workspace.CurrentCamera
+        if not camLocked then
+            prevCamType = cam.CameraType
+            camLocked = true
+        end
+        cam.CameraType = Enum.CameraType.Scriptable
+        cam.CFrame = CFrame.lookAt(pos + Vector3.new(0, 10, 12), pos)
+    end)
+end
+
+local function unlockCamera()
+    if not camLocked then return end
+    camLocked = false
+    pcall(function()
+        workspace.CurrentCamera.CameraType = prevCamType or Enum.CameraType.Custom
+    end)
 end
 
 ----------------------------------------------------------------
@@ -244,16 +359,14 @@ local function teleportTo(chest)
 end
 
 ----------------------------------------------------------------
--- INTERAÇÃO / AUTO CLICK
+-- INTERAÇÃO / AUTO CLICK (centro da tela)
 ----------------------------------------------------------------
-local function virtualClick(pos)
+local function centerClick()
     if not VirtualInputManager then return end
     pcall(function()
-        local cam = workspace.CurrentCamera
-        local screen, onScreen = cam:WorldToViewportPoint(pos)
-        if not onScreen then return end
+        local vs = workspace.CurrentCamera.ViewportSize
         local inset = GuiService:GetGuiInset()
-        local x, y = screen.X, screen.Y + inset.Y
+        local x, y = vs.X / 2, vs.Y / 2 + inset.Y
         VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 0)
         task.wait(0.03)
         VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 0)
@@ -271,8 +384,7 @@ local function interact(chest)
             pcall(fireproximityprompt, obj)
         end
     end
-    local pos = getPosition(chest)
-    if pos then virtualClick(pos) end
+    centerClick()
 end
 
 ----------------------------------------------------------------
@@ -280,22 +392,26 @@ end
 ----------------------------------------------------------------
 local function processChest(chest, alive)
     if not teleportTo(chest) then
-        markDone(chest) -- baú inacessível: não ficar preso nele
+        markDone(chest)
         return
     end
-    task.wait(0.3)
+    task.wait(CONFIG.POST_TP_WAIT)
 
     local startTime = os.clock()
     while alive() and isValid(chest)
         and (os.clock() - startTime) < CONFIG.INTERACT_TIME do
         local root, pos = getRoot(), getPosition(chest)
-        if root and pos and (root.Position - pos).Magnitude > CONFIG.MAX_DISTANCE then
-            teleportTo(chest)
+        if root and pos then
+            if (root.Position - pos).Magnitude > CONFIG.MAX_DISTANCE then
+                teleportTo(chest)
+            end
+            lockCamera(pos)
         end
         interact(chest)
         task.wait(CONFIG.CLICK_DELAY)
     end
 
+    unlockCamera()
     if alive() then markDone(chest) end
 end
 
@@ -320,11 +436,13 @@ local function farmLoop(myToken)
         end)
         if not ok then
             warn("[ErrorChestFarm] Erro no loop:", err)
+            unlockCamera()
             task.wait(1)
         end
         if updateUI then updateUI() end
         task.wait(0.1)
     end
+    unlockCamera()
 end
 
 local function startFarm()
@@ -338,6 +456,7 @@ end
 local function stopFarm()
     State.Running = false
     State.Token += 1
+    unlockCamera()
     if updateUI then updateUI() end
 end
 
@@ -419,7 +538,6 @@ local minBtn = create("TextButton", {
     TextSize = 18, TextColor3 = COLORS.Text, Parent = header,
 }, { corner(6) })
 
--- Conteúdo com rolagem
 local content = create("ScrollingFrame", {
     Name = "Content",
     Size = UDim2.new(1, -12, 1, -(HEADER_H + 10)),
@@ -453,164 +571,26 @@ local function button(text, color, order, parent, height)
 end
 
 local statusLabel = infoLabel(1)
-local targetLabel = infoLabel(2, 34)
+local targetLabel = infoLabel(2, 44)
 local foundLabel  = infoLabel(3)
 local doneLabel   = infoLabel(4)
 local startBtn    = button("START AUTO FARM", COLORS.Green, 5)
 local stopBtn     = button("STOP AUTO FARM", COLORS.Red, 6)
 local tpBtn       = button("TELEPORT TO ERROR CHEST", COLORS.Blue, 7)
 
-create("TextLabel", {
+-- Ajuste do tempo por baú
+local timeRow = create("Frame", {
     Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1,
-    Text = "Nome do baú no jogo (digite ou use o detector):",
-    Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = COLORS.Sub,
-    TextWrapped = true, LayoutOrder = 8, Parent = content,
+    LayoutOrder = 8, Parent = content,
 })
-local nameBox = create("TextBox", {
-    Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = COLORS.Header,
-    Text = "", PlaceholderText = "ex: Error Chest",
-    PlaceholderColor3 = COLORS.Sub, ClearTextOnFocus = false,
-    Font = Enum.Font.Gotham, TextSize = 13, TextColor3 = COLORS.Text,
-    LayoutOrder = 9, Parent = content,
+local timeMinus = create("TextButton", {
+    Size = UDim2.new(0, 36, 1, 0), BackgroundColor3 = COLORS.Header,
+    Text = "-", Font = Enum.Font.GothamBold, TextSize = 18,
+    TextColor3 = COLORS.Text, Parent = timeRow,
 }, { corner(6) })
-local detectBtn = button("🔍 DETECTAR BAÚ PERTO DE MIM", COLORS.Orange, 10)
-local resultsFrame = create("Frame", {
-    Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
-    BackgroundTransparency = 1, LayoutOrder = 11, Parent = content,
-}, {
-    create("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }),
+local timeLabel = create("TextLabel", {
+    Size = UDim2.new(1, -80, 1, 0), Position = UDim2.fromOffset(40, 0),
+    BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, TextSize = 12,
+    TextColor3 = COLORS.Text, Parent = timeRow,
 })
-
-local function clearResults()
-    for _, c in ipairs(resultsFrame:GetChildren()) do
-        if c:IsA("GuiObject") then c:Destroy() end
-    end
-end
-
-local function addResultLabel(text)
-    create("TextLabel", {
-        Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1, Text = text,
-        Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = COLORS.Sub,
-        TextWrapped = true, Parent = resultsFrame,
-    })
-end
-
-updateUI = function()
-    if State.Destroyed then return end
-    pcall(function()
-        statusLabel.Text = State.Running and "Status: 🟢 ON" or "Status: 🔴 OFF"
-        statusLabel.TextColor3 = State.Running and COLORS.Green or COLORS.Red
-        targetLabel.Text = string.format("Alvo: \"%s\" (%s)\nPendentes: %d",
-            CONFIG.CHEST_NAME, CONFIG.EXACT and "exato" or "contém", #getPending())
-        foundLabel.Text = "Error Chests encontrados: " .. State.Found
-        doneLabel.Text  = "Error Chests concluídos: " .. State.Done
-        startBtn.BackgroundTransparency = State.Running and 0.6 or 0
-        stopBtn.BackgroundTransparency  = State.Running and 0 or 0.6
-    end)
-end
-
--- Botões
-startBtn.Activated:Connect(startFarm)
-stopBtn.Activated:Connect(stopFarm)
-tpBtn.Activated:Connect(function() pcall(teleportToNearest) end)
-
-nameBox.FocusLost:Connect(function()
-    if nameBox.Text ~= "" then
-        setTarget(nameBox.Text, false)
-    end
-end)
-
-local detecting = false
-detectBtn.Activated:Connect(function()
-    if detecting then return end
-    detecting = true
-    clearResults()
-    addResultLabel("Procurando objetos perto de você...")
-    task.spawn(function()
-        local ok, list = pcall(detectNearby, CONFIG.DETECT_RADIUS)
-        clearResults()
-        if not ok or #list == 0 then
-            addResultLabel("Nada encontrado. Chegue mais perto do baú e tente de novo.")
-        else
-            addResultLabel("Toque no nome do baú:")
-            for i, item in ipairs(list) do
-                local b = button(string.format("%s  (%s, %.0fm)", item.name, item.class, item.dist),
-                    COLORS.Header, i + 1, resultsFrame, 28)
-                b.Font = Enum.Font.Gotham
-                b.TextSize = 11
-                b.Activated:Connect(function()
-                    setTarget(item.name, true) -- nome exato
-                    nameBox.Text = item.name
-                    clearResults()
-                    addResultLabel("✅ Alvo definido: " .. item.name .. ". Agora toque em START.")
-                end)
-            end
-        end
-        detecting = false
-    end)
-end)
-
--- Minimizar / maximizar
-local minimized = false
-minBtn.Activated:Connect(function()
-    minimized = not minimized
-    minBtn.Text = minimized and "+" or "–"
-    content.Visible = not minimized
-    TweenService:Create(main, TweenInfo.new(0.2, Enum.EasingStyle.Quad), {
-        Size = UDim2.fromOffset(WIDTH, minimized and HEADER_H or FULL_H),
-    }):Play()
-end)
-
--- Arrastar
-do
-    local dragging, dragInput, dragStart, startPos
-    table.insert(Connections, header.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1
-            or input.UserInputType == Enum.UserInputType.Touch then
-            dragging, dragStart, startPos = true, input.Position, main.Position
-            input.Changed:Connect(function()
-                if input.UserInputState == Enum.UserInputState.End then dragging = false end
-            end)
-        end
-    end))
-    table.insert(Connections, header.InputChanged:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseMovement
-            or input.UserInputType == Enum.UserInputType.Touch then
-            dragInput = input
-        end
-    end))
-    table.insert(Connections, UserInputService.InputChanged:Connect(function(input)
-        if dragging and input == dragInput then
-            local d = input.Position - dragStart
-            main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
-                startPos.Y.Scale, startPos.Y.Offset + d.Y)
-        end
-    end))
-end
-
-----------------------------------------------------------------
--- DETECÇÃO CONTÍNUA + LIMPEZA
-----------------------------------------------------------------
-table.insert(Connections, workspace.DescendantAdded:Connect(function(inst)
-    pcall(function() register(inst) end)
-end))
-
-task.spawn(function()
-    while not State.Destroyed do
-        scan()
-        updateUI()
-        task.wait(CONFIG.SCAN_INTERVAL)
-    end
-end)
-
-ENV.__ErrorChestFarm = {
-    Destroy = function()
-        State.Destroyed = true
-        stopFarm()
-        for _, c in ipairs(Connections) do pcall(function() c:Disconnect() end) end
-        pcall(function() gui:Destroy() end)
-    end,
-}
-
-updateUI()
-print("[ErrorChestFarm] v2 carregado.")
+local timePlus = create("
