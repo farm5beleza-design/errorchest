@@ -593,4 +593,182 @@ local timeLabel = create("TextLabel", {
     BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, TextSize = 12,
     TextColor3 = COLORS.Text, Parent = timeRow,
 })
-local timePlus = create("
+local timePlus = create("TextButton", {
+    Size = UDim2.new(0, 36, 1, 0), Position = UDim2.new(1, -36, 0, 0),
+    BackgroundColor3 = COLORS.Header, Text = "+", Font = Enum.Font.GothamBold,
+    TextSize = 18, TextColor3 = COLORS.Text, Parent = timeRow,
+}, { corner(6) })
+
+create("TextLabel", {
+    Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1,
+    Text = "Nome do baú (digite) ou use o detector:",
+    Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = COLORS.Sub,
+    TextWrapped = true, LayoutOrder = 9, Parent = content,
+})
+local nameBox = create("TextBox", {
+    Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = COLORS.Header,
+    Text = "", PlaceholderText = "ex: Error Chest",
+    PlaceholderColor3 = COLORS.Sub, ClearTextOnFocus = false,
+    Font = Enum.Font.Gotham, TextSize = 13, TextColor3 = COLORS.Text,
+    LayoutOrder = 10, Parent = content,
+}, { corner(6) })
+local detectBtn = button("🔍 DETECTAR BAÚ PERTO DE MIM", COLORS.Orange, 11)
+local resultsFrame = create("Frame", {
+    Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+    BackgroundTransparency = 1, LayoutOrder = 12, Parent = content,
+}, {
+    create("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }),
+})
+
+local function clearResults()
+    for _, c in ipairs(resultsFrame:GetChildren()) do
+        if c:IsA("GuiObject") then c:Destroy() end
+    end
+end
+
+local function addResultLabel(text)
+    create("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1, Text = text,
+        Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = COLORS.Sub,
+        TextWrapped = true, Parent = resultsFrame,
+    })
+end
+
+updateUI = function()
+    if State.Destroyed then return end
+    pcall(function()
+        statusLabel.Text = State.Running and "Status: 🟢 ON" or "Status: 🔴 OFF"
+        statusLabel.TextColor3 = State.Running and COLORS.Green or COLORS.Red
+        local mode = CONFIG.EXACT and "exato" or "contém"
+        if CONFIG.SIG then mode = mode .. " + forma/tamanho" end
+        targetLabel.Text = string.format("Alvo: \"%s\" (%s)\nPendentes: %d",
+            CONFIG.CHEST_NAME, mode, #getPending())
+        foundLabel.Text = "Error Chests encontrados: " .. State.Found
+        doneLabel.Text  = "Error Chests concluídos: " .. State.Done
+        timeLabel.Text  = "Tempo por baú: " .. CONFIG.INTERACT_TIME .. "s"
+        startBtn.BackgroundTransparency = State.Running and 0.6 or 0
+        stopBtn.BackgroundTransparency  = State.Running and 0 or 0.6
+    end)
+end
+
+-- Botões
+startBtn.Activated:Connect(startFarm)
+stopBtn.Activated:Connect(stopFarm)
+tpBtn.Activated:Connect(function() pcall(teleportToNearest) end)
+
+timeMinus.Activated:Connect(function()
+    CONFIG.INTERACT_TIME = math.max(2, CONFIG.INTERACT_TIME - 1)
+    updateUI()
+end)
+timePlus.Activated:Connect(function()
+    CONFIG.INTERACT_TIME = math.min(30, CONFIG.INTERACT_TIME + 1)
+    updateUI()
+end)
+
+nameBox.FocusLost:Connect(function()
+    if nameBox.Text ~= "" then
+        setTarget(nameBox.Text, false, nil)
+    end
+end)
+
+local detecting = false
+detectBtn.Activated:Connect(function()
+    if detecting then return end
+    detecting = true
+    clearResults()
+    addResultLabel("Procurando objetos perto de você...")
+    task.spawn(function()
+        local ok, list = pcall(detectNearby, CONFIG.DETECT_RADIUS)
+        clearResults()
+        if not ok or #list == 0 then
+            addResultLabel("Nada encontrado. Chegue mais perto do baú e tente de novo.")
+        else
+            addResultLabel("Toque no item que é o baú (veja o tamanho):")
+            for i, g in ipairs(list) do
+                local label = string.format("%s · %s · %.0fm%s", g.sig.name,
+                    sizeText(g.sig.size), g.dist, g.count > 1 and (" ×" .. g.count) or "")
+                local b = button(label, COLORS.Header, i + 1, resultsFrame, 30)
+                b.Font = Enum.Font.Gotham
+                b.TextSize = 11
+                b.Activated:Connect(function()
+                    setTarget(g.sig.name, true, g.sig)
+                    nameBox.Text = g.sig.name
+                    clearResults()
+                    addResultLabel("✅ Alvo definido: " .. g.sig.name ..
+                        ". Agora toque em START.")
+                end)
+            end
+        end
+        detecting = false
+    end)
+end)
+
+-- Minimizar / maximizar
+local minimized = false
+minBtn.Activated:Connect(function()
+    minimized = not minimized
+    minBtn.Text = minimized and "+" or "–"
+    content.Visible = not minimized
+    TweenService:Create(main, TweenInfo.new(0.2, Enum.EasingStyle.Quad), {
+        Size = UDim2.fromOffset(WIDTH, minimized and HEADER_H or FULL_H),
+    }):Play()
+end)
+
+-- Arrastar
+do
+    local dragging, dragInput, dragStart, startPos
+    table.insert(Connections, header.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging, dragStart, startPos = true, input.Position, main.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end))
+    table.insert(Connections, header.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragInput = input
+        end
+    end))
+    table.insert(Connections, UserInputService.InputChanged:Connect(function(input)
+        if dragging and input == dragInput then
+            local d = input.Position - dragStart
+            main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
+                startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end))
+end
+
+----------------------------------------------------------------
+-- DETECÇÃO CONTÍNUA + LIMPEZA
+----------------------------------------------------------------
+-- Novos objetos: espera um instante para os filhos (meshes) carregarem
+table.insert(Connections, workspace.DescendantAdded:Connect(function(inst)
+    task.delay(0.5, function()
+        if not State.Destroyed then
+            pcall(register, inst)
+        end
+    end)
+end))
+
+task.spawn(function()
+    while not State.Destroyed do
+        scan()
+        updateUI()
+        task.wait(CONFIG.SCAN_INTERVAL)
+    end
+end)
+
+ENV.__ErrorChestFarm = {
+    Destroy = function()
+        State.Destroyed = true
+        stopFarm()
+        for _, c in ipairs(Connections) do pcall(function() c:Disconnect() end) end
+        pcall(function() gui:Destroy() end)
+    end,
+}
+
+updateUI()
+print("[ErrorChestFarm] v3 carregado.")
