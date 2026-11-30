@@ -1,5 +1,5 @@
 --[[
-    ERROR CHEST AUTO FARM v6  |  Pet Simulator X  |  Delta Executor
+    ERROR CHEST AUTO FARM v7  |  Pet Simulator X  |  Delta Executor
     ---------------------------------------------------------------
     - Detector identifica o baú por NOME + TAMANHO + MESH (não confunde
       com outros itens que tenham o mesmo nome, ex: "Coins")
@@ -53,6 +53,7 @@ local CONFIG = {
     WORLDS          = { "Spawn", "Fantasy", "Tech", "Axolotl Ocean", "Pixel", "Cat", "Doodle" },
     IDLE_BEFORE_HOP = 6,   -- s sem baús pendentes antes de trocar
     WORLD_WAIT      = 8,   -- s de espera após trocar de mundo
+    HOP_USE_POS     = false, -- teleporte por posição (desativado: levava ao void)
 }
 
 ----------------------------------------------------------------
@@ -466,7 +467,7 @@ local function hopWorld()
     local ok = pcall(function() remote:FireServer(name) end)
     -- o aviso ao servidor não move o personagem: vai até a posição aprendida
     local pos = State.WorldPos[name]
-    if ok and pos then
+    if ok and pos and CONFIG.HOP_USE_POS then
         task.wait(1.5)
         local root = getRoot()
         if root then
@@ -696,7 +697,7 @@ do
     end
 end
 
-local HEADER_H, FULL_H, WIDTH = 36, 300, 260
+local HEADER_H, FULL_H, WIDTH = 36, 280, 260
 
 local main = create("Frame", {
     Name = "Main", Size = UDim2.fromOffset(WIDTH, FULL_H),
@@ -713,7 +714,7 @@ local header = create("Frame", {
     BorderSizePixel = 0, Parent = main,
 })
 create("TextLabel", {
-    Size = UDim2.new(1, -50, 1, 0), Position = UDim2.fromOffset(12, 0),
+    Size = UDim2.new(1, -86, 1, 0), Position = UDim2.fromOffset(12, 0),
     BackgroundTransparency = 1, Text = "⚡ Error Chest Farm",
     Font = Enum.Font.GothamBold, TextSize = 14, TextColor3 = COLORS.Text,
     TextXAlignment = Enum.TextXAlignment.Left, Parent = header,
@@ -722,6 +723,11 @@ local minBtn = create("TextButton", {
     Size = UDim2.fromOffset(28, 24), Position = UDim2.new(1, -34, 0.5, -12),
     BackgroundColor3 = COLORS.Accent, Text = "–", Font = Enum.Font.GothamBold,
     TextSize = 18, TextColor3 = COLORS.Text, Parent = header,
+}, { corner(6) })
+local closeBtn = create("TextButton", {
+    Size = UDim2.fromOffset(28, 24), Position = UDim2.new(1, -68, 0.5, -12),
+    BackgroundColor3 = COLORS.Red, Text = "X", Font = Enum.Font.GothamBold,
+    TextSize = 14, TextColor3 = Color3.new(1, 1, 1), Parent = header,
 }, { corner(6) })
 
 local content = create("ScrollingFrame", {
@@ -757,7 +763,7 @@ local function button(text, color, order, parent, height)
 end
 
 local statusLabel = infoLabel(1)
-local targetLabel = infoLabel(2, 72)
+local targetLabel = infoLabel(2, 44)
 local foundLabel  = infoLabel(3)
 local doneLabel   = infoLabel(4)
 local startBtn    = button("START AUTO FARM", COLORS.Green, 5)
@@ -799,6 +805,8 @@ local hopNowBtn = button("IR AO PRÓXIMO MUNDO (teste)", COLORS.Blue, 11)
 local learnBtn = button("APRENDER MUNDOS: OFF", COLORS.Header, 12)
 local meshBtn = button("FILTRO MESH/TEXTURA: OFF", COLORS.Header, 13)
 local clearSigsBtn = button("LIMPAR ALVOS SALVOS", COLORS.Red, 14)
+-- troca automática de mundo desativada por enquanto
+for _, o in ipairs({ hopBtn, worldsBox, hopNowBtn, learnBtn }) do o.Visible = false end
 
 create("TextLabel", {
     Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1,
@@ -846,9 +854,8 @@ updateUI = function()
         else
             alvo = "\"" .. CONFIG.CHEST_NAME .. "\" (só pelo nome)"
         end
-        targetLabel.Text = string.format(
-            "Alvo: %s\nPendentes: %d\nÚltimo mundo: %s\nMundos aprendidos: %d",
-            alvo, #getPending(), State.LastWorld, countWorlds())
+        targetLabel.Text = string.format("Alvo: %s\nPendentes: %d",
+            alvo, #getPending())
         hopBtn.Text = "TROCAR DE MUNDO: " .. (CONFIG.WORLD_HOP and "ON" or "OFF")
         hopBtn.BackgroundColor3 = CONFIG.WORLD_HOP and COLORS.Green or COLORS.Header
         learnBtn.Text = "APRENDER MUNDOS: " .. (State.Learning and "ON" or "OFF")
@@ -903,6 +910,9 @@ meshBtn.Activated:Connect(function()
     updateUI()
 end)
 clearSigsBtn.Activated:Connect(clearSigs)
+closeBtn.Activated:Connect(function()
+    if ENV.__ErrorChestFarm then ENV.__ErrorChestFarm.Destroy() end
+end)
 
 timeMinus.Activated:Connect(function()
     CONFIG.INTERACT_TIME = math.max(2, CONFIG.INTERACT_TIME - 1)
@@ -1020,4 +1030,4 @@ ENV.__ErrorChestFarm = {
 }
 
 updateUI()
-print("[ErrorChestFarm] v6 carregado.")
+print("[ErrorChestFarm] v7 carregado.")
